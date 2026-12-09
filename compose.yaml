@@ -1,0 +1,21 @@
+services:
+  remnadog:
+    image: ${REMNADOG_IMAGE:-ghcr.io/lanakod/remnadog:latest}
+    restart: unless-stopped
+    env_file: .env
+    group_add:
+      - "${DOCKER_SOCKET_GID:-0}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: ${DOCKER_SOCKET_SOURCE:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - state:/state
+volumes:
+  state:

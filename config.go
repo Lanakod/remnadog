@@ -1,0 +1,181 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+type service struct {
+	name               string
+	autoRestart, caddy bool
+	probe              *url.URL
+}
+
+type watchConfig struct {
+	node, caddyfile, socket, stateDir  string
+	services                           []service
+	interval, timeout, grace, cooldown time.Duration
+	failures, hourlyLimit              int
+}
+
+type telegramConfig struct {
+	token, chat string
+	thread      int
+}
+
+var containerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+var tokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
+
+func env(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func nodeName() string {
+	name := []rune(env("NODE_NAME", "remnadog"))
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, string(name[:min(120, len(name))]))
+}
+
+func loadWatchConfig() (watchConfig, error) {
+	cfg := watchConfig{
+		node:      nodeName(),
+		caddyfile: env("CADDYFILE_PATH", "/etc/caddy/Caddyfile"),
+		socket:    env("DOCKER_SOCKET", "/var/run/docker.sock"),
+		stateDir:  env("STATE_DIR", "/state"),
+	}
+	for _, entry := range []struct {
+		key, value string
+		dest       *time.Duration
+		allowZero  bool
+	}{
+		{"POLL_INTERVAL", "30s", &cfg.interval, false},
+		{"CHECK_TIMEOUT", "5s", &cfg.timeout, false},
+		{"STARTUP_GRACE", "60s", &cfg.grace, true},
+		{"RESTART_COOLDOWN", "5m", &cfg.cooldown, false},
+	} {
+		value, err := time.ParseDuration(env(entry.key, entry.value))
+		if err != nil || value < 0 || (value == 0 && !entry.allowZero) {
+			return cfg, fmt.Errorf("invalid duration in %s", entry.key)
+		}
+		*entry.dest = value
+	}
+	var err error
+	cfg.failures, err = positiveInt("FAILURE_THRESHOLD", "3", 2)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.hourlyLimit, err = positiveInt("MAX_RESTARTS_PER_HOUR", "2", 1)
+	if err != nil {
+		return cfg, err
+	}
+	for _, prefix := range []string{"REMNANODE", "CADDY"} {
+		name := env(prefix+"_CONTAINER", "")
+		if name == "" && prefix == "CADDY" {
+			continue
+		}
+		if !containerName.MatchString(name) || len(name) > 255 {
+			return cfg, fmt.Errorf("%s_CONTAINER must be an exact Docker container name", prefix)
+		}
+		auto, err := strconv.ParseBool(env(prefix+"_AUTO_RESTART", "false"))
+		if err != nil {
+			return cfg, fmt.Errorf("invalid boolean in %s_AUTO_RESTART", prefix)
+		}
+		var probe *url.URL
+		if raw := env(prefix+"_PROBE", ""); raw != "" {
+			probe, err = parseProbe(raw)
+			if err != nil {
+				return cfg, fmt.Errorf("invalid URL in %s_PROBE", prefix)
+			}
+		}
+		cfg.services = append(cfg.services, service{name: name, caddy: prefix == "CADDY", autoRestart: auto, probe: probe})
+	}
+	if len(cfg.services) == 2 {
+		if cfg.services[0].name == cfg.services[1].name {
+			return cfg, fmt.Errorf("REMNANODE_CONTAINER and CADDY_CONTAINER must be different")
+		}
+		if !filepath.IsAbs(cfg.caddyfile) {
+			return cfg, fmt.Errorf("CADDYFILE_PATH must be absolute")
+		}
+	}
+	return cfg, nil
+}
+
+func positiveInt(key, fallback string, minimum int) (int, error) {
+	value, err := strconv.Atoi(env(key, fallback))
+	if err != nil || value < minimum {
+		return 0, fmt.Errorf("%s must be an integer >= %d", key, minimum)
+	}
+	return value, nil
+}
+
+func parseProbe(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return nil, fmt.Errorf("invalid probe URL")
+	}
+	switch u.Scheme {
+	case "http", "https":
+	case "tcp":
+		if _, _, err := net.SplitHostPort(u.Host); err != nil || u.Port() == "" || u.Path != "" || u.RawQuery != "" {
+			return nil, fmt.Errorf("TCP probe requires host and port")
+		}
+	default:
+		return nil, fmt.Errorf("invalid probe scheme")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return nil, fmt.Errorf("invalid probe port")
+		}
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && !localIP(ip) {
+		return nil, fmt.Errorf("probe address must be local")
+	}
+	return u, nil
+}
+
+func loadTelegramConfig() (telegramConfig, error) {
+	cfg := telegramConfig{token: env("TELEGRAM_BOT_TOKEN", ""), chat: env("TELEGRAM_CHAT_ID", "")}
+	if path := env("TELEGRAM_BOT_TOKEN_FILE", ""); path != "" {
+		if cfg.token != "" {
+			return cfg, fmt.Errorf("set only one Telegram token source")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return cfg, fmt.Errorf("cannot read TELEGRAM_BOT_TOKEN_FILE")
+		}
+		cfg.token = strings.TrimSpace(string(data))
+		if cfg.token == "" {
+			return cfg, fmt.Errorf("TELEGRAM_BOT_TOKEN_FILE is empty")
+		}
+	}
+	if env("TELEGRAM_MESSAGE_THREAD_ID", "") != "" {
+		var err error
+		cfg.thread, err = positiveInt("TELEGRAM_MESSAGE_THREAD_ID", "", 1)
+		if err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.token == "" && cfg.chat == "" && cfg.thread == 0 {
+		return cfg, nil
+	}
+	if !tokenPattern.MatchString(cfg.token) || cfg.chat == "" {
+		return cfg, fmt.Errorf("Telegram requires a valid bot token and TELEGRAM_CHAT_ID")
+	}
+	return cfg, nil
+}
