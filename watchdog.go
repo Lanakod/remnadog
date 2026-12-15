@@ -1,251 +1,249 @@
 package main
 
 import (
+	"bytes"
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 )
 
-const localProbeFailed = "running (local probe failed)"
+const (
+	ok      = "HEALTHY"
+	bad     = "DOWN"
+	warn    = "DEGRADED"
+	unknown = "UNKNOWN"
+	start   = "STARTING"
+)
 
-type engine interface {
-	inspect(context.Context, string) (containerState, error)
-	validate(context.Context, string, string) error
-	restart(context.Context, string) error
+type result struct{ level, key, detail string }
+type record struct {
+	AwaitPrimary           bool
+	Scope                  string
+	Inspected              time.Time
+	Route                  int
+	PendingTraffic         string
+	Deferred, DownReported bool
+	Level, Key, Pending    string
+	Hits                   int
+	Since, Last, Window    time.Time
+	Changes                int
+	ID                     string
+	Started, RestartWindow time.Time
+	Count, Restarts        int
 }
-
-type serviceMonitor struct {
-	service
-	last                   containerState
-	streak                 int
-	localFailure           bool
-	diagnostic, lastReason string
-	incident               bool
-	notified               map[string]bool
-	recheckAt, validateAt  time.Time
-}
-
 type watchdog struct {
 	watchConfig
-	engine   engine
-	notify   func(string)
-	monitors []serviceMonitor
-	budgetMu sync.Mutex
+	engine interface {
+		inspect(context.Context, string) (containerState, error)
+	}
+	canSave     func() bool
+	notify      func(string)
+	deliver     func(string, string) bool
+	destination string
+	records     map[string]*record
+	previous    []byte
+	ready       time.Time
+	backend     backendHistory
 }
 
-func newWatchdog(cfg watchConfig, docker engine, notify func(string)) *watchdog {
-	w := &watchdog{watchConfig: cfg, engine: docker, notify: notify}
-	for _, svc := range cfg.services {
-		w.monitors = append(w.monitors, serviceMonitor{service: svc})
+func newWatchdog(c watchConfig, d *dockerEngine, f func(string)) *watchdog {
+	w := &watchdog{watchConfig: c, engine: d, notify: f, ready: time.Now().Add(c.grace), records: map[string]*record{}}
+	fstate, e := os.Open(w.path())
+	if e == nil {
+		defer fstate.Close()
+		b, err := io.ReadAll(io.LimitReader(fstate, 1<<20))
+		if err != nil || len(b) >= 1<<20 || json.Unmarshal(b, &w.records) != nil || w.records == nil {
+			log.Print("Повреждён файл состояния")
+			w.records = map[string]*record{}
+		}
+	} else if !os.IsNotExist(e) {
+		log.Print("Нет доступа к состоянию")
 	}
 	return w
 }
 
-func (w *watchdog) run(ctx context.Context) {
-	var group sync.WaitGroup
-	for i := range w.monitors {
-		group.Go(func() {
-			m := &w.monitors[i]
-			for ctx.Err() == nil {
-				w.check(ctx, m)
-				timer := time.NewTimer(w.interval)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-				case <-timer.C:
-				}
-			}
-		})
+func (w *watchdog) path() string { return filepath.Join(w.stateDir, "monitor.json") }
+
+func (w *watchdog) save() {
+	if w.canSave != nil && !w.canSave() {
+		return
 	}
-	group.Wait()
-}
-
-func (w *watchdog) message(m *serviceMonitor, reason, action string) string {
-	role := "Remnawave Node"
-	if m.caddy {
-		role = "Caddy"
+	b, err := json.Marshal(w.records)
+	if err != nil {
+		log.Print("Ошибка кодирования состояния")
+		return
 	}
-	return fmt.Sprintf("[%s] %s (%s) | %s | %s", w.node, role, m.name, reason, action)
-}
-
-func (w *watchdog) event(m *serviceMonitor, reason, action string) {
-	message := w.message(m, reason, action)
-	log.Print(message)
-	w.notify(message)
-}
-
-func (w *watchdog) once(m *serviceMonitor, reason, action string) {
-	if m.notified == nil {
-		m.notified = make(map[string]bool)
+	if bytes.Equal(b, w.previous) {
+		return
 	}
-	if !m.notified[reason] {
-		m.notified[reason] = true
-		w.event(m, reason, action)
+	if writeState(w.stateDir, w.path(), w.records) != nil {
+		log.Print("Ошибка записи состояния")
+		return
 	}
+	w.previous = b
 }
 
-func (w *watchdog) maintenance() bool {
-	// Permission or filesystem errors also suppress actions.
-	_, err := os.Lstat(filepath.Join(w.stateDir, "maintenance"))
-	return !errors.Is(err, os.ErrNotExist)
-}
-
-func (w *watchdog) inspect(ctx context.Context, name string) (containerState, error) {
-	ctx, cancel := context.WithTimeout(ctx, w.timeout)
-	defer cancel()
-	return w.engine.inspect(ctx, name)
-}
-
-func (w *watchdog) runningDiagnosis(ctx context.Context, m *serviceMonitor, state containerState) (string, bool, bool) {
-	reason, failed := diagnosis(state)
-	if m.probe != nil {
-		ctx, cancel := context.WithTimeout(ctx, w.timeout)
-		defer cancel()
-		if !probeHealthy(ctx, m.probe) {
-			return localProbeFailed, true, false
+func (r *record) valid(now time.Time) bool {
+	if r == nil || r.Route < 0 || r.Route > 7 || r.Hits < 0 || r.Changes < 0 || r.Restarts < 0 || r.Count < 0 {
+		return false
+	}
+	if len(r.PendingTraffic) > 512 || len(r.ID) > 128 || len(r.Key) > 512 || len(r.Pending) > 600 {
+		return false
+	}
+	future := now.Add(time.Minute)
+	if r.Last.After(future) || r.Window.After(future) || r.Since.After(future) || r.RestartWindow.After(future) || r.Inspected.After(future) {
+		return false
+	}
+	switch r.Level {
+	case start:
+		return true
+	case bad, warn, unknown:
+		if r.Last.IsZero() {
+			return false
 		}
-		if state.health == "" {
-			return "running (local probe passed; no Docker HEALTHCHECK)", false, true
-		}
-	}
-	return reason, failed, state.health == "healthy" || state.health == ""
-}
-
-func (w *watchdog) check(ctx context.Context, m *serviceMonitor) {
-	state, err := w.inspect(ctx, m.name)
-	now := time.Now()
-	maintenance := w.maintenance()
-	var reason string
-	var failed, local, recovered bool
-	switch {
-	case errors.Is(err, errMissing):
-		reason, failed = "container missing", true
-	case err != nil:
-		reason, failed = "Docker API unavailable or returned an error", true
-	case state.status != "running":
-		reason, _ = diagnosis(state)
-		failed = true
-	case now.Before(m.recheckAt) || (!state.started.IsZero() && now.Sub(state.started) < w.grace):
-		reason = "running (startup grace)"
+	case ok:
 	default:
-		reason, local, recovered = w.runningDiagnosis(ctx, m, state)
-		failed = local
+		return false
 	}
-	if ctx.Err() != nil {
-		return
-	}
-	diagnostic := reason
-	if maintenance {
-		diagnostic += " | maintenance: actions suppressed"
-	}
-	previousReason := m.diagnostic
-	if diagnostic != previousReason {
-		log.Print(w.message(m, diagnostic, "observed"))
-		m.diagnostic = diagnostic
-	}
-
-	// Only consecutive failures of the same running process qualify.
-	sameProcess := m.last.id == state.id && m.last.status == state.status && m.last.started.Equal(state.started)
-	if !sameProcess || m.localFailure != local || (!local && reason != m.lastReason) {
-		m.streak = 0
-	}
-	m.lastReason = reason
-	m.last, m.localFailure = state, local
-
-	if !failed {
-		m.streak = 0
-		if m.incident && recovered {
-			w.event(m, reason, "recovery observed")
-			m.incident = false
-			m.notified = nil
-		}
-		return
-	}
-	m.streak = min(m.streak+1, w.failures)
-	if m.streak < w.failures {
-		return
-	}
-	m.incident = true
-	w.once(m, reason, "failure confirmed")
-	if local && m.autoRestart && !maintenance && !now.Before(m.validateAt) {
-		w.restore(ctx, m, state)
-	}
+	return !r.Since.IsZero() && !r.Window.IsZero()
 }
 
-func (w *watchdog) budget(m *serviceMonitor, reserve bool) bool {
-	w.budgetMu.Lock()
-	allowed, err := restartBudget(w.stateDir, m.name, time.Now(), w.cooldown, w.hourlyLimit, reserve)
-	w.budgetMu.Unlock()
-	if err != nil {
-		w.once(m, errRestartState.Error(), "automatic restart suppressed")
+func (w *watchdog) get(name string) *record {
+	r := w.records[name]
+	if !r.valid(time.Now()) {
+		var scope string
+		if r != nil && len(r.Scope) == 64 {
+			scope = r.Scope
+		}
+		r = &record{Level: start, Scope: scope}
+		w.records[name] = r
 	}
-	return allowed
+	return r
 }
 
-func (w *watchdog) stillRunning(ctx context.Context, m *serviceMonitor, expected containerState) (containerState, bool) {
-	current, err := w.inspect(ctx, m.name)
-	return current, err == nil && current.id == expected.id && current.status == "running" &&
-		current.started.Equal(expected.started)
+func (w *watchdog) observe(name string, v result, now time.Time) string {
+	r := w.get(name)
+	if now.Before(w.ready) || v.level == start {
+		r.Pending = ""
+		r.Hits = 0
+		return ""
+	}
+	changed := r.Level != v.level || r.Key != v.key
+	event := v.level
+	if changed {
+		p := v.level
+		// Changing diagnostics must not hide a continuous outage.
+		if (r.Level == ok || r.Level == start || r.Level == unknown) && (v.level == bad || v.level == warn) {
+			// A continuous incident may alternate between DOWN and DEGRADED.
+			p = "unhealthy"
+		} else if r.Level == v.level {
+			p += "/" + v.key
+		}
+		if p != r.Pending {
+			r.Pending = p
+			r.Hits = 0
+		}
+		r.Hits++
+		n := w.failures
+		if v.level == ok {
+			n = w.recoveries
+		}
+		if r.Hits < n {
+			return ""
+		}
+		if r.Window.IsZero() || now.Sub(r.Window) > 10*time.Minute {
+			r.Window = now
+			r.Changes = 0
+		}
+		r.Changes++
+		if v.level == ok && r.Level != start {
+			event = "RECOVERED"
+			v.detail += fmt.Sprintf("\nПродолжительность: %s", now.Sub(r.Since).Round(time.Second))
+		}
+		if r.Level == start || r.Level == ok {
+			r.Since = now
+		}
+		r.Level = v.level
+		r.Key = v.key
+	} else if r.Deferred && now.Sub(r.Last) >= w.cooldown {
+		if v.level == ok {
+			event = "RECOVERED"
+		}
+		v.detail += "\nИтог после частых переключений"
+	} else if v.level == ok || w.reminder == 0 || now.Sub(r.Last) < max(w.reminder, w.cooldown) {
+		r.Pending = ""
+		r.Hits = 0
+		return ""
+	}
+	r.Pending = ""
+	r.Hits = 0
+	if r.Changes >= 4 && now.Sub(r.Window) <= 10*time.Minute {
+		v.detail += "\nЧастые переключения"
+		if r.Changes > 4 && now.Sub(r.Last) < w.cooldown && name != "TLS" && (v.level != bad || r.DownReported) {
+			r.Deferred = true
+			return ""
+		}
+	}
+	msg := fmt.Sprintf("ShadowCDN | %s\n%s: %s\n%s\n%s", w.node, name, event, v.detail, now.In(time.FixedZone("MSK", 10800)).Format("02.01.2006 15:04 MST"))
+	log.Print(msg)
+	r.Deferred = false
+	r.DownReported = v.level == bad
+	if event != ok {
+		r.Last = now
+		return msg
+	}
+	return ""
 }
 
-func (w *watchdog) restore(ctx context.Context, m *serviceMonitor, state containerState) {
-	if !w.budget(m, false) || w.maintenance() {
-		return
+func (w *watchdog) container(r *record, s containerState, now time.Time) result {
+	if !r.Inspected.IsZero() && now.Sub(r.Inspected) > 5*time.Minute {
+		// The delta spans an unknown period. Do not assign it to the last five minutes.
+		r.Restarts = 0
+		r.Count = s.count
+		r.Started = s.started
 	}
-	if m.caddy {
-		if _, ok := w.stillRunning(ctx, m, state); !ok {
-			m.streak = 0
-			return
+	if now.Sub(r.Inspected) >= time.Minute || r.Inspected.After(now) {
+		r.Inspected = now
+	}
+	if r.ID != "" && s.id != r.ID {
+		r.Restarts = 0
+
+	}
+	if now.Sub(r.RestartWindow) > 5*time.Minute {
+		r.Restarts = 0
+	}
+	restarted := r.ID != "" && r.ID == s.id && (s.count > r.Count || !s.started.Equal(r.Started))
+	if restarted {
+		if r.Restarts == 0 {
+			r.RestartWindow = now
 		}
-		validation, cancel := context.WithTimeout(ctx, w.timeout)
-		err := w.engine.validate(validation, state.id, w.caddyfile)
-		cancel()
-		if err != nil {
-			m.validateAt = time.Now().Add(w.cooldown)
-			if ctx.Err() != nil {
-				return
-			}
-			summary := "Caddyfile validation could not run"
-			switch {
-			case errors.Is(err, errInvalidCaddyfile):
-				summary = errInvalidCaddyfile.Error()
-			case errors.Is(err, context.DeadlineExceeded):
-				summary = "Caddyfile validation timed out"
-			}
-			w.once(m, summary, "Caddy restart refused")
-			return
-		}
+		r.Restarts += max(1, s.count-r.Count)
 	}
-	current, ok := w.stillRunning(ctx, m, state)
-	if !ok {
-		m.streak = 0
-		return
+	r.ID = s.id
+	r.Count = s.count
+	r.Started = s.started
+	reason, failed := diagnosis(s)
+	switch {
+	case s.oom:
+		return result{bad, "", "OOMKilled"}
+	case s.status == "restarting" && r.Restarts >= 3:
+		return result{bad, "loop", "Цикл перезапусков"}
+	case s.status != "running":
+		return result{bad, "", reason}
+	case failed:
+		return result{bad, "", reason}
+	case r.Restarts >= 3:
+		return result{warn, "loop", "Повторные перезапуски за 5 минут"}
+	case now.Sub(s.started) < w.grace:
+		return result{start, "", ""}
+	case s.health != "" && s.health != "healthy":
+		return result{unknown, "", reason}
+
 	}
-	confirmedReason, failed, _ := w.runningDiagnosis(ctx, m, current)
-	if !failed || ctx.Err() != nil || w.maintenance() || !w.budget(m, true) {
-		m.streak = 0
-		return
-	}
-	// The final exact-name check happens after the probe and state fsync.
-	final, ok := w.stillRunning(ctx, m, state)
-	if !ok || (confirmedReason != localProbeFailed && final.health != "unhealthy") || ctx.Err() != nil || w.maintenance() {
-		m.streak = 0
-		return
-	}
-	w.event(m, confirmedReason, "attempting automatic restart")
-	restart, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	err := w.engine.restart(restart, state.id)
-	cancel()
-	m.recheckAt = time.Now().Add(w.grace)
-	m.streak = 0
-	if err != nil {
-		w.event(m, "restart result unavailable or Docker rejected it", "waiting for recheck")
-		return
-	}
-	w.event(m, "Docker acknowledged restart", "waiting for recheck")
+	return result{ok, "", reason}
 }

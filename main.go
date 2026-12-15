@@ -37,8 +37,8 @@ func run(ctx context.Context, args []string) error {
 			return nil
 		}
 	}
-	if len(args) > 1 || (len(args) == 1 && args[0] != "test-telegram") {
-		return errors.New("usage: remnadog [test-telegram | maintenance on | maintenance off]")
+	if len(args) > 1 || (len(args) == 1 && args[0] != "test-telegram" && args[0] != "check-config") {
+		return errors.New("usage: remnadog [check-config | test-telegram | maintenance on | maintenance off]")
 	}
 	telegramCfg, err := loadTelegramConfig()
 	if err != nil {
@@ -48,28 +48,52 @@ func run(ctx context.Context, args []string) error {
 		log.Printf("Telegram disabled: %v", err)
 		telegramCfg = telegramConfig{}
 	}
-	if len(args) == 1 {
+	if len(args) == 1 && args[0] == "test-telegram" {
 		if telegramCfg.token == "" {
-			return errors.New("configure Telegram to send a test notification")
+			return errors.New("Для проверки уведомлений настройте Telegram")
 		}
 		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
-		if err := newTelegram(telegramCfg).send(ctx, "["+nodeName()+"] Remnadog | test notification"); err != nil {
+		if err := newTelegram(telegramCfg).send(ctx, "["+nodeName()+"] Remnadog | проверка уведомлений"); err != nil {
 			return err
 		}
-		log.Print("Telegram test notification delivered")
+		log.Print("Проверочное сообщение доставлено в Telegram")
 		return nil
 	}
 	cfg, err := loadWatchConfig()
 	if err != nil {
+		if len(args) == 0 && env("WAIT_ON_CONFIG_ERROR", "false") == "true" {
+			log.Printf("Ошибка конфигурации: %v. Исправьте настройки и пересоздайте контейнер.", err)
+			<-ctx.Done()
+			return nil
+		}
 		return err
 	}
-	notify := func(string) {}
-	if telegramCfg.token != "" {
-		sender := newTelegram(telegramCfg)
-		go sender.run(ctx)
-		notify = sender.enqueue
+	if len(args) == 1 {
+		if len(cfg.services) > 0 {
+			info, e := os.Stat(cfg.socket)
+			if e != nil || info.Mode()&os.ModeSocket == 0 {
+				return errors.New("DOCKER_SOCKET недоступен или не является Unix-сокетом. Проверьте compose.docker.yaml и DOCKER_SOCKET_GID")
+			}
+		}
+		f, err := os.CreateTemp(cfg.stateDir, ".check-*")
+		if err != nil {
+			return errors.New("STATE_DIR недоступен для записи")
+		}
+		if err = f.Close(); err != nil {
+			return errors.New("Ошибка записи в STATE_DIR")
+		}
+		if os.Remove(f.Name()) != nil {
+			return errors.New("Ошибка удаления временного файла в STATE_DIR")
+		}
+		return nil
 	}
-	newWatchdog(cfg, newDockerEngine(cfg.socket), notify).run(ctx)
+	w := newWatchdog(cfg, newDockerEngine(cfg.socket), func(string) {})
+	if telegramCfg.token != "" {
+		q := newOutbox(cfg.stateDir, cfg.node, newTelegram(telegramCfg))
+		q.attach(w)
+		go q.run(ctx)
+	}
+	w.run(ctx)
 	return nil
 }

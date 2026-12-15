@@ -1,0 +1,12 @@
+# Opt in only when container inspection is needed.
+services:
+  remnadog:
+    group_add:
+      - "${DOCKER_SOCKET_GID:?Set DOCKER_SOCKET_GID to the group ID of the proxy or engine socket}"
+    volumes:
+      - type: bind
+        source: ${DOCKER_SOCKET_SOURCE:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false

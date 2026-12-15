@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+
 	"math/rand/v2"
 	"net/http"
 	"time"
@@ -15,9 +15,9 @@ import (
 
 type telegram struct {
 	telegramConfig
-	client    *http.Client
-	base      string
-	queue     chan string
+	client *http.Client
+	base   string
+
 	notBefore time.Time // Only the delivery worker uses this field.
 }
 
@@ -25,37 +25,18 @@ func newTelegram(cfg telegramConfig) *telegram {
 	return &telegram{
 		telegramConfig: cfg, base: "https://api.telegram.org",
 		client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: rejectRedirect},
-		queue:  make(chan string, 64),
 	}
 }
 
-func (t *telegram) enqueue(message string) {
-	select {
-	case t.queue <- message:
-	default:
-		log.Print("Telegram queue full; notification dropped")
-	}
-}
-
-func (t *telegram) run(ctx context.Context) {
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-			return
-		case message := <-t.queue:
-			if err := t.send(ctx, message); err != nil && ctx.Err() == nil {
-				log.Printf("Telegram notification failed: %v", err)
-			}
-		}
-	}
-}
-
-func (t *telegram) send(ctx context.Context, message string) error {
-	body, err := json.Marshal(struct {
+func (t *telegram) payload(message string) ([]byte, error) {
+	return json.Marshal(struct {
 		Chat   string `json:"chat_id"`
 		Thread int    `json:"message_thread_id,omitempty"`
 		Text   string `json:"text"`
 	}{t.chat, t.thread, message})
+}
+func (t *telegram) send(ctx context.Context, message string) error {
+	body, err := t.payload(message)
 	if err != nil {
 		return errors.New("cannot encode Telegram message")
 	}

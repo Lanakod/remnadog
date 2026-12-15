@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,12 +13,13 @@ import (
 )
 
 var (
-	errMissing          = errors.New("container missing")
-	errInvalidCaddyfile = errors.New("Caddyfile validation failed")
-	errDocker           = errors.New("Docker API unavailable or returned an error")
+	errMissing = errors.New("container missing")
+	errDocker  = errors.New("Docker API unavailable or returned an error")
 )
 
 type containerState struct {
+	oom                bool
+	count              int
 	id, status, health string
 	started            time.Time
 }
@@ -43,21 +43,10 @@ func rejectRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
-func (d *dockerEngine) request(ctx context.Context, method, path string, input, output any) error {
-	var body io.Reader
-	if input != nil {
-		data, err := json.Marshal(input)
-		if err != nil {
-			return errDocker
-		}
-		body = bytes.NewReader(data)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, d.base+path, body)
+func (d *dockerEngine) request(ctx context.Context, path string, output any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.base+path, nil)
 	if err != nil {
 		return errDocker
-	}
-	if input != nil {
-		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
@@ -86,15 +75,16 @@ func (d *dockerEngine) request(ctx context.Context, method, path string, input, 
 
 func (d *dockerEngine) inspect(ctx context.Context, name string) (containerState, error) {
 	var result struct {
-		ID, Name string
-		State    *struct {
-			Status                            string
-			Running, Paused, Restarting, Dead bool
-			StartedAt                         time.Time
-			Health                            *struct{ Status string }
+		ID, Name     string
+		RestartCount int
+		State        *struct {
+			Status                                       string
+			OOMKilled, Running, Paused, Restarting, Dead bool
+			StartedAt                                    time.Time
+			Health                                       *struct{ Status string }
 		}
 	}
-	err := d.request(ctx, http.MethodGet, "/containers/"+url.PathEscape(name)+"/json", nil, &result)
+	err := d.request(ctx, "/containers/"+url.PathEscape(name)+"/json", &result)
 	if err != nil {
 		return containerState{}, err
 	}
@@ -102,10 +92,10 @@ func (d *dockerEngine) inspect(ctx context.Context, name string) (containerState
 		// The inspect route also accepts IDs and prefixes.
 		return containerState{}, errMissing
 	}
-	if result.ID == "" || result.State == nil || result.State.Status == "" {
+	if len(result.ID) > 128 || result.ID == "" || result.State == nil || result.State.Status == "" {
 		return containerState{}, errDocker
 	}
-	state := containerState{id: result.ID, status: result.State.Status, started: result.State.StartedAt}
+	state := containerState{oom: result.State.OOMKilled, count: result.RestartCount, id: result.ID, status: result.State.Status, started: result.State.StartedAt}
 	switch {
 	case result.State.Paused:
 		state.status = "paused"
@@ -125,65 +115,21 @@ func (d *dockerEngine) inspect(ctx context.Context, name string) (containerState
 	return state, nil
 }
 
-func (d *dockerEngine) validate(ctx context.Context, id, configPath string) error {
-	var created struct{ ID string }
-	command := struct{ Cmd []string }{Cmd: []string{"caddy", "validate", "--config", configPath, "--adapter", "caddyfile"}}
-	err := d.request(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/exec", command, &created)
-	if err != nil {
-		return err
-	}
-	if created.ID == "" {
-		return errDocker
-	}
-	path := "/exec/" + url.PathEscape(created.ID)
-	if err := d.request(ctx, http.MethodPost, path+"/start", struct{ Detach bool }{true}, nil); err != nil {
-		return err
-	}
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		var result struct {
-			Running  bool
-			ExitCode *int
-		}
-		err := d.request(ctx, http.MethodGet, path+"/json", nil, &result)
-		if err != nil {
-			return err
-		}
-		if !result.Running && result.ExitCode != nil {
-			if *result.ExitCode != 0 {
-				return errInvalidCaddyfile
-			}
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-func (d *dockerEngine) restart(ctx context.Context, id string) error {
-	// Docker uses the target's configured stop timeout and stop signal.
-	return d.request(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/restart", nil, nil)
-}
-
 func diagnosis(c containerState) (string, bool) {
 	if c.status != "running" {
-		return fmt.Sprintf("container status: %s", safeStatus(c.status)), false
+		return fmt.Sprintf("Состояние контейнера: %s", safeStatus(c.status)), false
 	}
 	switch c.health {
 	case "unhealthy":
-		return "unhealthy (Docker HEALTHCHECK failed)", true
+		return "unhealthy (Ошибка Docker HEALTHCHECK)", true
 	case "starting":
-		return "running (Docker HEALTHCHECK starting)", false
+		return "running (Запуск Docker HEALTHCHECK)", false
 	case "":
-		return "running (service check not configured)", false
+		return "running (без Docker HEALTHCHECK)", false
 	case "healthy":
-		return "running (Docker HEALTHCHECK passed)", false
+		return "running (Docker HEALTHCHECK успешен)", false
 	default:
-		return "running (Docker HEALTHCHECK status unknown)", false
+		return "running (Неизвестный Docker HEALTHCHECK)", false
 	}
 }
 
