@@ -1,21 +1,22 @@
 services:
   remnadog:
-    image: ${REMNADOG_IMAGE:-ghcr.io/lanakod/remnadog:latest}
-    restart: "on-failure:5"
+    image: ${REMNADOG_IMAGE:?Set REMNADOG_IMAGE to a verified local image or a previously pulled digest}
+    pull_policy: never
+    restart: unless-stopped
     env_file: .env
-    group_add:
-      - "${DOCKER_SOCKET_GID:-0}"
+    environment:
+      WAIT_ON_CONFIG_ERROR: 'true'
+    healthcheck:
+      test: ["CMD", "/remnadog", "check-config"]
+      interval: 2m
+      timeout: 10s
+      retries: 2
+    user: "65532:65532"
     read_only: true
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
     volumes:
-      - type: bind
-        source: ${DOCKER_SOCKET_SOURCE:-/var/run/docker.sock}
-        target: /var/run/docker.sock
-        read_only: true
-        bind:
-          create_host_path: false
       - state:/state
 volumes:
   state:

@@ -21,6 +21,10 @@ jobs:
       - run: |
           cp .env.example .env
           docker compose config --quiet
+          DOCKER_SOCKET_GID=100 docker compose -f compose.yaml -f compose.host.yaml -f compose.docker.yaml -f compose.metrics.yaml -f compose.secret.yaml config --quiet
+      - run: |
+          docker pull powerdns/dnsdist-20:2.0.12
+          ./integration/dnsdist.sh
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
