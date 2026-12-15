@@ -14,16 +14,16 @@ import (
 )
 
 type service struct {
-	name               string
-	autoRestart, caddy bool
-	probe              *url.URL
+	name  string
+	probe *url.URL
 }
 
 type watchConfig struct {
-	node, caddyfile, socket, stateDir  string
+	settings
+	node, socket, stateDir             string
 	services                           []service
 	interval, timeout, grace, cooldown time.Duration
-	failures, hourlyLimit              int
+	failures                           int
 }
 
 type telegramConfig struct {
@@ -53,10 +53,9 @@ func nodeName() string {
 
 func loadWatchConfig() (watchConfig, error) {
 	cfg := watchConfig{
-		node:      nodeName(),
-		caddyfile: env("CADDYFILE_PATH", "/etc/caddy/Caddyfile"),
-		socket:    env("DOCKER_SOCKET", "/var/run/docker.sock"),
-		stateDir:  env("STATE_DIR", "/state"),
+		node:     nodeName(),
+		socket:   env("DOCKER_SOCKET", "/var/run/docker.sock"),
+		stateDir: env("STATE_DIR", "/state"),
 	}
 	for _, entry := range []struct {
 		key, value string
@@ -66,7 +65,7 @@ func loadWatchConfig() (watchConfig, error) {
 		{"POLL_INTERVAL", "30s", &cfg.interval, false},
 		{"CHECK_TIMEOUT", "5s", &cfg.timeout, false},
 		{"STARTUP_GRACE", "60s", &cfg.grace, true},
-		{"RESTART_COOLDOWN", "5m", &cfg.cooldown, false},
+		{"TELEGRAM_COOLDOWN", "5m", &cfg.cooldown, true},
 	} {
 		value, err := time.ParseDuration(env(entry.key, entry.value))
 		if err != nil || value < 0 || (value == 0 && !entry.allowZero) {
@@ -75,25 +74,30 @@ func loadWatchConfig() (watchConfig, error) {
 		*entry.dest = value
 	}
 	var err error
-	cfg.failures, err = positiveInt("FAILURE_THRESHOLD", "3", 2)
+	cfg.failures, err = positiveInt("FAILURE_THRESHOLD", "3", 1)
 	if err != nil {
 		return cfg, err
 	}
-	cfg.hourlyLimit, err = positiveInt("MAX_RESTARTS_PER_HOUR", "2", 1)
-	if err != nil {
-		return cfg, err
+	if !filepath.IsAbs(cfg.stateDir) || !filepath.IsAbs(cfg.socket) {
+		return cfg, fmt.Errorf("STATE_DIR and DOCKER_SOCKET must be absolute")
+	}
+	list := env("CONTAINERS", "")
+	if list == "" && env("REMNANODE_CONTAINER", "") == "" {
+		list = "remnanode,caddy,adguardhome,dnsdist"
 	}
 	for _, prefix := range []string{"REMNANODE", "CADDY"} {
 		name := env(prefix+"_CONTAINER", "")
-		if name == "" && prefix == "CADDY" {
+		if name == "" && prefix == "REMNANODE" {
+			name = "remnanode"
+		}
+		if name == "" && list != "" && prefix == "CADDY" && list != "-" {
+			name = "caddy"
+		}
+		if name == "" {
 			continue
 		}
 		if !containerName.MatchString(name) || len(name) > 255 {
-			return cfg, fmt.Errorf("%s_CONTAINER must be an exact Docker container name", prefix)
-		}
-		auto, err := strconv.ParseBool(env(prefix+"_AUTO_RESTART", "false"))
-		if err != nil {
-			return cfg, fmt.Errorf("invalid boolean in %s_AUTO_RESTART", prefix)
+			return cfg, fmt.Errorf("invalid %s_CONTAINER", prefix)
 		}
 		var probe *url.URL
 		if raw := env(prefix+"_PROBE", ""); raw != "" {
@@ -102,15 +106,26 @@ func loadWatchConfig() (watchConfig, error) {
 				return cfg, fmt.Errorf("invalid URL in %s_PROBE", prefix)
 			}
 		}
-		cfg.services = append(cfg.services, service{name: name, caddy: prefix == "CADDY", autoRestart: auto, probe: probe})
+		if list == "" {
+			cfg.services = append(cfg.services, service{name: name, probe: probe})
+		} else if probe != nil {
+			cfg.extra = append(cfg.extra, service{name: name, probe: probe})
+		}
 	}
-	if len(cfg.services) == 2 {
-		if cfg.services[0].name == cfg.services[1].name {
-			return cfg, fmt.Errorf("REMNANODE_CONTAINER and CADDY_CONTAINER must be different")
+	if list != "" && list != "-" {
+		for _, name := range strings.Split(list, ",") {
+			cfg.services = append(cfg.services, service{name: strings.TrimSpace(name)})
 		}
-		if !filepath.IsAbs(cfg.caddyfile) {
-			return cfg, fmt.Errorf("CADDYFILE_PATH must be absolute")
+	}
+	seen := map[string]bool{}
+	for _, v := range cfg.services {
+		if seen[v.name] || !containerName.MatchString(v.name) || len(v.name) > 255 || len(cfg.services) > 32 {
+			return cfg, fmt.Errorf("invalid or duplicate container name")
 		}
+		seen[v.name] = true
+	}
+	if err = cfg.configure(); err != nil {
+		return cfg, err
 	}
 	return cfg, nil
 }

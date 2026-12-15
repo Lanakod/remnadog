@@ -2,201 +2,276 @@ package main
 
 import (
 	"context"
-	"errors"
+	"encoding/binary"
+	"encoding/pem"
+	"fmt"
+	dns "golang.org/x/net/dns/dnsmessage"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-type fakeEngine struct {
-	container               containerState
-	inspectErr, validateErr error
-	names, restarts         []string
-	validations             int
-}
-
-func (f *fakeEngine) inspect(_ context.Context, name string) (containerState, error) {
-	f.names = append(f.names, name)
-	return f.container, f.inspectErr
-}
-
-func (f *fakeEngine) validate(context.Context, string, string) error {
-	f.validations++
-	return f.validateErr
-}
-
-func (f *fakeEngine) restart(_ context.Context, id string) error {
-	f.restarts = append(f.restarts, id)
-	return nil
-}
-
-func TestDiagnosisWithoutHealthcheck(t *testing.T) {
-	reason, failed := diagnosis(containerState{status: "running"})
-	if failed || reason != "running (service check not configured)" {
-		t.Fatalf("diagnosis = %q, failed = %v", reason, failed)
+func TestLifecycle(t *testing.T) {
+	var phase atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/containers/node/json" {
+			t.Error("unexpected Docker request")
+		}
+		p := phase.Load()
+		id, status := "old", "running"
+		if p == 1 {
+			status = "exited"
+		}
+		if p == 2 {
+			id = "new"
+		}
+		if p == 3 {
+			w.WriteHeader(503)
+			return
+		}
+		fmt.Fprintf(w, `{"Id":"%s","Name":"/node","State":{"Status":"%s","Running":true,"StartedAt":"2020-01-01T00:00:00Z"}}`, id, status)
+	}))
+	defer server.Close()
+	c := watchConfig{stateDir: t.TempDir(), timeout: time.Second, failures: 2, services: []service{{name: "node"}}}
+	c.recoveries = 2
+	var messages []string
+	makeWatch := func() *watchdog {
+		return newWatchdog(c, &dockerEngine{base: server.URL, client: server.Client()}, func(s string) { messages = append(messages, s) })
+	}
+	w := makeWatch()
+	poll := func(p int32, n int) {
+		phase.Store(p)
+		for range n {
+			w.poll(t.Context())
+		}
+	}
+	poll(0, 2)
+	poll(1, 1)
+	poll(2, 2)
+	if len(messages) != 0 {
+		t.Fatal(messages)
+	}
+	poll(1, 3)
+	w = makeWatch()
+	poll(1, 2)
+	poll(0, 2)
+	poll(3, 3)
+	if len(messages) != 3 || !strings.Contains(messages[1], "RECOVERED") || !strings.Contains(messages[2], "Docker API: UNKNOWN") {
+		t.Fatal(messages)
+	}
+	if os.WriteFile(w.path(), []byte("{"), 0600) != nil || len(makeWatch().records) != 0 {
+		t.Fatal("corrupt state")
 	}
 }
-
-func TestWatchdog(t *testing.T) {
-	for _, tc := range []struct {
-		name, status, health    string
-		inspectErr, validateErr error
-		caddy                   bool
-		wantRestart             int
-		wantMessage             string
-	}{
-		{name: "without HEALTHCHECK", status: "running"},
-		{name: "running unhealthy", status: "running", health: "unhealthy", wantRestart: 1},
-		{name: "manually stopped", status: "exited", health: "unhealthy", wantMessage: "exited"},
-		{name: "Docker unavailable", status: "running", health: "unhealthy", inspectErr: errors.New("unavailable"), wantMessage: "Docker API unavailable"},
-		{name: "invalid Caddyfile", status: "running", health: "unhealthy", caddy: true, validateErr: errInvalidCaddyfile, wantMessage: "validation failed"},
-		{name: "validation timeout", status: "running", health: "unhealthy", caddy: true, validateErr: context.DeadlineExceeded, wantMessage: "validation timed out"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fake := &fakeEngine{container: containerState{id: "original-id", status: tc.status, health: tc.health}, inspectErr: tc.inspectErr, validateErr: tc.validateErr}
-			cfg := watchConfig{
-				node: "test-node", timeout: time.Second, failures: 3, cooldown: time.Minute, hourlyLimit: 2,
-				stateDir: t.TempDir(), services: []service{{name: "target", autoRestart: true, caddy: tc.caddy}},
+func TestDNS(t *testing.T) {
+	for _, mode := range []string{"NXDOMAIN", "wrongID", "wrongQuestion", "slow", "timeout", "udp"} {
+		t.Run(mode, func(t *testing.T) {
+			l, e := net.Listen("tcp", "127.0.0.1:0")
+			if e != nil {
+				t.Fatal(e)
 			}
-			var events []string
-			w := newWatchdog(cfg, fake, func(message string) { events = append(events, message) })
-			for i := 0; i < cfg.failures-1; i++ {
-				w.check(context.Background(), &w.monitors[0])
+			defer l.Close()
+			u, e := net.ListenPacket("udp", l.Addr().String())
+			if e != nil {
+				t.Fatal(e)
 			}
-			if len(fake.restarts) != 0 {
-				t.Fatal("restart before failure threshold")
+			defer u.Close()
+			answer := func(b []byte) []byte {
+				var a dns.Message
+				if a.Unpack(b) != nil {
+					return nil
+				}
+				a.Response = true
+				a.RCode = dns.RCodeNameError
+				switch mode {
+				case "wrongID":
+					a.ID++
+				case "wrongQuestion":
+					a.Questions[0].Type = dns.TypeAAAA
+				case "slow":
+					time.Sleep(15 * time.Millisecond)
+				case "timeout":
+					time.Sleep(150 * time.Millisecond)
+				default:
+					if mode == "udp" {
+						a.RCode = 0
+						a.Answers = []dns.Resource{{Header: dns.ResourceHeader{Name: a.Questions[0].Name, Class: dns.ClassINET}, Body: &dns.AResource{A: [4]byte{1, 2, 3, 4}}}}
+					}
+				}
+				data, _ := a.Pack()
+				return data
 			}
-			w.check(context.Background(), &w.monitors[0])
-			if len(fake.restarts) != tc.wantRestart {
-				t.Fatalf("restarts = %v, want %d", fake.restarts, tc.wantRestart)
+			go func() {
+				c, e := l.Accept()
+				if e != nil {
+					return
+				}
+				defer c.Close()
+				var n uint16
+				binary.Read(c, binary.BigEndian, &n)
+				b := make([]byte, n)
+				io.ReadFull(c, b)
+				b = answer(b)
+				c.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(b))), b...))
+			}()
+			w := watchdog{}
+			w.timeout = 100 * time.Millisecond
+			w.slow = time.Second
+			w.tests = []question{{"test.invalid", "NXDOMAIN"}}
+			want := bad
+			switch mode {
+			case "NXDOMAIN":
+				want = ok
+			case "slow":
+				want = warn
+				w.slow = time.Millisecond
+			case "udp":
+				want = ok
+				w.udp = true
+				w.tests[0].want = "A"
+				go func() {
+					b := make([]byte, 512)
+					n, a, e := u.ReadFrom(b)
+					if e == nil {
+						u.WriteTo(answer(b[:n]), a)
+					}
+				}()
 			}
-			if len(fake.restarts) > 0 && fake.restarts[0] != "original-id" {
-				t.Fatal("restart did not use inspected ID")
-			}
-			if !strings.Contains(strings.Join(events, "\n"), tc.wantMessage) {
-				t.Fatalf("events = %v, want %q", events, tc.wantMessage)
-			}
-			if !tc.caddy && fake.validations != 0 {
-				t.Fatal("Caddy validation ran with Caddy disabled")
+			if v := w.endpoint(t.Context(), l.Addr().String()); v.level != want {
+				t.Fatal(v)
 			}
 		})
 	}
 }
-
-func TestBudgetSurvivesProcessRestart(t *testing.T) {
-	dir := t.TempDir()
+func TestBackend(t *testing.T) {
+	var b strings.Builder
+	for i, n := range []string{"AdGuard-Home", "AdGuard-Public-1", "AdGuard-Public-2"} {
+		for _, k := range []string{"status", "queries"} {
+			fmt.Fprintf(&b, "dnsdist_server_%s{server=%q,address=\"127.0.0.1:%d\"} 1\n", k, n, i)
+		}
+	}
+	m, valid := parseMetrics([]byte(b.String()))
+	if !valid || m.up != 7 {
+		t.Fatal(m)
+	}
+	w := watchdog{}
 	now := time.Now()
-	if allowed, err := reserveAttempt(dir, "node", now, time.Minute, 2); !allowed || err != nil {
-		t.Fatalf("first attempt = %v, %v", allowed, err)
+	good := result{level: ok}
+	check := func(a string, up int, want string) result {
+		m.up = up
+		v := w.combine(result{level: a}, good, m, true, now)
+		if v.level != want {
+			t.Fatal(v)
+		}
+		return v
 	}
-	for _, tc := range []struct {
-		offset  time.Duration
-		allowed bool
-	}{
-		{time.Second, false}, {time.Minute, true}, {2 * time.Minute, false}, {time.Hour, true},
-	} {
-		if allowed, err := reserveAttempt(dir, "node", now.Add(tc.offset), time.Minute, 2); allowed != tc.allowed || err != nil {
-			t.Fatalf("offset %v: got %v, %v, want %v", tc.offset, allowed, err, tc.allowed)
+	check(bad, 6, warn)
+	m.q[1]++
+	if !strings.Contains(check(bad, 6, warn).detail, "Рост запросов: Public-1") {
+		t.Fatal("no failover")
+	}
+	check(bad, 0, bad)
+	m.q[0]++
+	check(ok, 7, ok)
+	m.q[1]++
+	check(ok, 6, warn)
+	m.q[0]++
+	if !strings.Contains(check(ok, 7, warn).detail, "Частые") {
+		t.Fatal("flap")
+	}
+	m.q = [3]uint64{}
+	if !strings.Contains(check(ok, 7, warn).detail, unknown) {
+		t.Fatal("reset")
+	}
+}
+func TestTLS(t *testing.T) {
+	s := httptest.NewTLSServer(http.NotFoundHandler())
+	defer s.Close()
+	w := watchdog{}
+	w.timeout = time.Second
+	w.sni = "wrong.invalid"
+	w.tlsAddr = s.Listener.Addr().String()
+	if v := w.tlsCheck(context.Background()); v.key != "hostname" {
+		t.Fatal(v)
+	}
+	c := s.Certificate()
+	w.days = []int{30, 7, 1}
+	if v := w.certificate(c, c.NotAfter.Add(-48*time.Hour)); v.key != "7" {
+		t.Fatal(v)
+	}
+	if w.certificate(c, c.NotAfter).level != bad {
+		t.Fatal("expired")
+	}
+	w.cert = t.TempDir() + "/fullchain.pem"
+	for _, b := range [][]byte{c.Raw, []byte("different")} {
+		if err := os.WriteFile(w.cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if (w.certificate(c, c.NotAfter.Add(-40*24*time.Hour)).level == ok) != (len(b) == len(c.Raw)) {
+			t.Fatal("fingerprint")
 		}
 	}
 }
-
-func TestCaddyDisabledByEmptyName(t *testing.T) {
-	t.Setenv("REMNANODE_CONTAINER", "test-node")
+func TestConfig(t *testing.T) {
+	t.Setenv("REMNANODE_CONTAINER", "node")
 	t.Setenv("CADDY_CONTAINER", "")
-	t.Setenv("CADDY_PROBE", "invalid probe")
-	t.Setenv("CADDY_AUTO_RESTART", "true")
-	cfg, err := loadWatchConfig()
-	if err != nil {
-		t.Fatal(err)
+	t.Setenv("CADDY_PROBE", "bad")
+	c, e := loadWatchConfig()
+	if e != nil || len(c.services) != 1 {
+		t.Fatal(e)
 	}
-	fake := &fakeEngine{container: containerState{id: "node-id", status: "running"}}
-	w := newWatchdog(cfg, fake, func(string) {})
-	for i := range w.monitors {
-		w.check(context.Background(), &w.monitors[i])
+	t.Setenv("DNSDIST_DNS", "8.8.8.8:53")
+	if _, e = loadWatchConfig(); e == nil {
+		t.Fatal("nonlocal")
 	}
-	if len(fake.names) != 1 || fake.names[0] != "test-node" || fake.validations != 0 {
-		t.Fatalf("unexpected Docker actions: inspections %v, validations %d", fake.names, fake.validations)
+}
+func TestTelegramUnavailable(t *testing.T) {
+	s := httptest.NewServer(http.NotFoundHandler())
+	s.Close()
+	bot := newTelegram(telegramConfig{})
+	bot.base = s.URL
+	if code, _ := bot.sendOnce(t.Context(), nil); code != 0 {
+		t.Fatal(code)
 	}
 }
 
-func TestRestartRechecksStateAndIdentity(t *testing.T) {
-	for _, replacement := range []containerState{
-		{id: "same", status: "exited"},
-		{id: "same", status: "paused"},
-		{id: "same", status: "running", health: "healthy"},
-		{id: "new", status: "running", health: "unhealthy"},
-	} {
-		fake := &changingEngine{fakeEngine: fakeEngine{container: containerState{id: "same", status: "running", health: "unhealthy"}}, changed: replacement}
-		w := newWatchdog(watchConfig{timeout: time.Second, cooldown: time.Minute, failures: 2,
-			hourlyLimit: 2, stateDir: t.TempDir(), services: []service{{name: "target", autoRestart: true}}}, fake, func(string) {})
-		w.check(context.Background(), &w.monitors[0])
-		w.check(context.Background(), &w.monitors[0])
-		if len(fake.restarts) != 0 || len(fake.names) != 4 {
-			t.Fatalf("changed to %+v: restarts %v, inspections %v", replacement, fake.restarts, fake.names)
+func TestRestartAndOOM(t *testing.T) {
+	w := watchdog{}
+	r := record{ID: "same"}
+	now := time.Now()
+	s := containerState{id: "same", status: "running", count: 3}
+	if w.container(&r, s, now).key != "loop" {
+		t.Fatal("restart loop")
+	}
+	s.oom = true
+	if w.container(&r, s, now).detail != "OOMKilled" {
+		t.Fatal("oom")
+	}
+}
+func TestMetricsAuth(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pass, auth := r.BasicAuth()
+		if !auth || pass != "fixture" || r.URL.Path != "/metrics" || r.Method != "GET" {
+			t.Error("metrics request")
 		}
-	}
-}
-
-type changingEngine struct {
-	fakeEngine
-	changed containerState
-}
-
-func (f *changingEngine) inspect(ctx context.Context, name string) (containerState, error) {
-	before, err := f.fakeEngine.inspect(ctx, name)
-	if len(f.names) == 4 {
-		return f.changed, nil
-	}
-	return before, err
-}
-
-func TestMaintenanceAndInvalidStateSuppressRestart(t *testing.T) {
-	for name, file := range map[string]string{"maintenance": "maintenance", "corrupt state": "restarts.json"} {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, file), []byte("{broken"), 0600); err != nil {
-				t.Fatal(err)
+		for _, n := range []string{"AdGuard-Home", "AdGuard-Public-1", "AdGuard-Public-2"} {
+			for _, k := range []string{"status", "queries"} {
+				fmt.Fprintf(w, "dnsdist_server_%s{server=%q,address=\"local\"} 1\n", k, n)
 			}
-			fake := &fakeEngine{container: containerState{id: "node-id", status: "running", health: "unhealthy"}}
-			w := newWatchdog(watchConfig{timeout: time.Second, cooldown: time.Minute, failures: 2,
-				hourlyLimit: 2, stateDir: dir, services: []service{{name: "target", autoRestart: true}}}, fake, func(string) {})
-			w.check(context.Background(), &w.monitors[0])
-			w.check(context.Background(), &w.monitors[0])
-			if len(fake.restarts) != 0 {
-				t.Fatalf("unexpected restart: %v", fake.restarts)
-			}
-		})
-	}
-}
-
-func TestRestartAcknowledgementIsNotRecovery(t *testing.T) {
-	fake := &fakeEngine{container: containerState{id: "node-id", status: "running", health: "unhealthy"}}
-	var events []string
-	w := newWatchdog(watchConfig{timeout: time.Second, cooldown: time.Minute, grace: time.Minute, failures: 2,
-		hourlyLimit: 2, stateDir: t.TempDir(), services: []service{{name: "target", autoRestart: true}}}, fake, func(message string) {
-		events = append(events, message)
-	})
-	m := &w.monitors[0]
-	w.check(context.Background(), m)
-	w.check(context.Background(), m)
-	fake.container.health = "healthy"
-	w.check(context.Background(), m)
-	if len(fake.restarts) != 1 || strings.Contains(strings.Join(events, "\n"), "recovery observed") {
-		t.Fatalf("unexpected restart or recovery before grace: %v, %v", fake.restarts, events)
-	}
-	m.recheckAt = time.Now().Add(-time.Second)
-	w.check(context.Background(), m)
-	w.check(context.Background(), m)
-	var recoveries int
-	for _, event := range events {
-		if strings.Contains(event, "recovery observed") {
-			recoveries++
 		}
-	}
-	if recoveries != 1 {
-		t.Fatalf("recovery messages = %d, want 1", recoveries)
+	}))
+	defer s.Close()
+	w := watchdog{}
+	w.metrics = s.Listener.Addr().String()
+	w.password = "fixture"
+	w.timeout = time.Second
+	if m, ok := w.metricsRead(t.Context()); !ok || m.up != 7 {
+		t.Fatal(m)
 	}
 }

@@ -50,14 +50,14 @@ func run(ctx context.Context, args []string) error {
 	}
 	if len(args) == 1 {
 		if telegramCfg.token == "" {
-			return errors.New("configure Telegram to send a test notification")
+			return errors.New("configure Telegram to send a проверка уведомлений")
 		}
 		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
-		if err := newTelegram(telegramCfg).send(ctx, "["+nodeName()+"] Remnadog | test notification"); err != nil {
+		if err := newTelegram(telegramCfg).send(ctx, "["+nodeName()+"] Remnadog | проверка уведомлений"); err != nil {
 			return err
 		}
-		log.Print("Telegram test notification delivered")
+		log.Print("Telegram проверка уведомлений delivered")
 		return nil
 	}
 	cfg, err := loadWatchConfig()
