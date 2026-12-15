@@ -90,7 +90,7 @@ func loadWatchConfig() (watchConfig, error) {
 		if name == "" && prefix == "REMNANODE" {
 			name = "remnanode"
 		}
-		if name == "" && list != "" && prefix == "CADDY" && list != "-" {
+		if name == "" && list != "" && prefix == "CADDY" {
 			name = "caddy"
 		}
 		if name == "" {
@@ -109,7 +109,7 @@ func loadWatchConfig() (watchConfig, error) {
 		if list == "" {
 			cfg.services = append(cfg.services, service{name: name, probe: probe})
 		} else if probe != nil {
-			cfg.extra = append(cfg.extra, service{name: name, probe: probe})
+			cfg.extra = append(cfg.extra, service{name: prefix, probe: probe})
 		}
 	}
 	if list != "" && list != "-" {
@@ -126,6 +126,9 @@ func loadWatchConfig() (watchConfig, error) {
 	}
 	if err = cfg.configure(); err != nil {
 		return cfg, err
+	}
+	if len(cfg.services)+len(cfg.extra) == 0 && cfg.sni == "" && cfg.agh == "" && cfg.dist == "" && cfg.hysteria == 0 {
+		return cfg, fmt.Errorf("no monitoring checks enabled")
 	}
 	return cfg, nil
 }

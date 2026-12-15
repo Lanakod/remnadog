@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
-	"math/bits"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -18,11 +16,15 @@ type sample struct {
 	q  [3]uint64
 }
 type backendHistory struct {
-	prev    sample
-	valid   bool
-	last    int
-	window  time.Time
-	changes int
+	awaitPrimary bool
+	prev         sample
+	valid        bool
+	last         int
+	window       time.Time
+	changes      int
+	event        string
+	lastEvent    time.Time
+	deferred     bool
 }
 
 var metric = regexp.MustCompile(`(?m)^dnsdist_server_(status|queries)\{server="(AdGuard-Home|AdGuard-Public-1|AdGuard-Public-2)",address="[^"\n]+"\} ([0-9]+)$`)
@@ -78,40 +80,58 @@ func (w *watchdog) metricsRead(ctx context.Context) (sample, bool) {
 	return parseMetrics(b)
 }
 
-func (h *backendHistory) traffic(m sample, now time.Time) (string, bool) {
-	mask := 0
-	names := []string{"AGH", "Public-1", "Public-2"}
+func (w *watchdog) takeTrafficEvent() string {
+	event := w.backend.event
+	w.backend.event = ""
+	return event
+}
+
+func trafficNames(mask int) string {
 	var used []string
+	for i, name := range []string{"AGH", "Public-1", "Public-2"} {
+		if mask&(1<<i) != 0 {
+			used = append(used, name)
+		}
+	}
+	if len(used) == 0 {
+		return unknown
+	}
+	return strings.Join(used, ",")
+}
+
+func (h *backendHistory) traffic(m sample, now time.Time) (string, bool) {
+	h.event = ""
+	mask := 0
 	if h.valid {
 		for i, n := range m.q {
 			if n < h.prev.q[i] {
-				mask = 0
-				used = nil
-				break
+				// A counter reset invalidates all deltas and the old flapping window.
+				*h = backendHistory{prev: m, valid: true, awaitPrimary: h.awaitPrimary}
+				return unknown, false
 			}
 			if n > h.prev.q[i] {
 				mask |= 1 << i
-				used = append(used, names[i])
 			}
 		}
 	}
 	h.valid = true
 	h.prev = m
-	if now.Sub(h.window) > 10*time.Minute {
+	if h.window.IsZero() || now.Sub(h.window) >= 10*time.Minute {
 		h.window = now
 		h.changes = 0
 	}
-	if bits.OnesCount(uint(mask)) == 1 && mask != h.last {
+	if mask != 0 && mask != h.last {
 		if h.last != 0 {
 			h.changes++
 		}
+		// Mixed intervals prove forwarding to several backends but not the
+		// order in which traffic moved. Do not infer a single active server.
+		if mask != 1 || h.last != 0 || h.awaitPrimary {
+			h.event = "DNS — рост счётчиков запросов: " + trafficNames(mask)
+		}
 		h.last = mask
-		log.Print("DNS: рост запросов ", used)
 	}
-	if len(used) == 0 {
-		return unknown, h.changes >= 3
-	}
-	return strings.Join(used, ","), h.changes >= 3
+	return trafficNames(mask), h.changes >= 3
 }
 
 func (w *watchdog) combine(a, d result, m sample, valid bool, now time.Time) result {
@@ -123,7 +143,9 @@ func (w *watchdog) combine(a, d result, m sample, valid bool, now time.Time) res
 		v.key += "/agh" + a.key
 	}
 	if !valid {
-		w.backend = backendHistory{}
+		// Keep the last evidence across a missed scrape. The next valid
+		// sample is compared with the last valid counters, including resets.
+		w.backend.event = ""
 		v.detail += "\nBackend UNKNOWN"
 		if w.metrics != "" && v.level == ok {
 			v.level = unknown
@@ -131,6 +153,17 @@ func (w *watchdog) combine(a, d result, m sample, valid bool, now time.Time) res
 		return v
 	}
 	used, flap := w.backend.traffic(m, now)
+	h := &w.backend
+	if flap && h.event != "" && now.Sub(h.lastEvent) < w.cooldown {
+		h.deferred = true
+		h.event = ""
+	} else if h.deferred && now.Sub(h.lastEvent) >= w.cooldown && h.event == "" {
+		h.event = "DNS — последний наблюдавшийся рост запросов: " + trafficNames(h.last) + "; текущий интервал: " + used
+	}
+	if h.event != "" {
+		h.lastEvent = now
+		h.deferred = false
+	}
 	status := func(bit int) string {
 		if m.up&bit != 0 {
 			return "UP"
@@ -138,7 +171,18 @@ func (w *watchdog) combine(a, d result, m sample, valid bool, now time.Time) res
 		return bad
 	}
 	v.detail += fmt.Sprintf("\nPrimary %s, Public-1 %s, Public-2 %s\nРост запросов: %s", status(1), status(2), status(4), used)
-	if strings.Contains(used, "Public-") && m.up == 7 && !strings.HasPrefix(used, "AGH,") {
+	if used == unknown && h.last != 0 {
+		v.detail += "\nПоследний наблюдавшийся рост: " + trafficNames(h.last)
+	}
+	if m.up&1 == 0 || h.last&6 != 0 {
+		h.awaitPrimary = true
+	} else if used == "AGH" {
+		h.awaitPrimary = false
+	}
+	if h.awaitPrimary && m.up == 7 {
+		if used == unknown {
+			v.detail += "\nВозврат запросов только на AGH не подтверждён"
+		}
 		if v.level == ok {
 			v.level = warn
 		}

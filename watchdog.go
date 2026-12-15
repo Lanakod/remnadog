@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -24,6 +22,11 @@ const (
 
 type result struct{ level, key, detail string }
 type record struct {
+	AwaitPrimary           bool
+	Scope                  string
+	Inspected              time.Time
+	Route                  int
+	PendingTraffic         string
 	Deferred, DownReported bool
 	Level, Key, Pending    string
 	Hits                   int
@@ -38,11 +41,14 @@ type watchdog struct {
 	engine interface {
 		inspect(context.Context, string) (containerState, error)
 	}
-	notify   func(string)
-	records  map[string]*record
-	previous []byte
-	ready    time.Time
-	backend  backendHistory
+	canSave     func() bool
+	notify      func(string)
+	deliver     func(string, string) bool
+	destination string
+	records     map[string]*record
+	previous    []byte
+	ready       time.Time
+	backend     backendHistory
 }
 
 func newWatchdog(c watchConfig, d *dockerEngine, f func(string)) *watchdog {
@@ -64,7 +70,14 @@ func newWatchdog(c watchConfig, d *dockerEngine, f func(string)) *watchdog {
 func (w *watchdog) path() string { return filepath.Join(w.stateDir, "monitor.json") }
 
 func (w *watchdog) save() {
-	b, _ := json.Marshal(w.records)
+	if w.canSave != nil && !w.canSave() {
+		return
+	}
+	b, err := json.Marshal(w.records)
+	if err != nil {
+		log.Print("Ошибка кодирования состояния")
+		return
+	}
 	if bytes.Equal(b, w.previous) {
 		return
 	}
@@ -75,10 +88,39 @@ func (w *watchdog) save() {
 	w.previous = b
 }
 
+func (r *record) valid(now time.Time) bool {
+	if r == nil || r.Route < 0 || r.Route > 7 || r.Hits < 0 || r.Changes < 0 || r.Restarts < 0 || r.Count < 0 {
+		return false
+	}
+	if len(r.PendingTraffic) > 512 || len(r.ID) > 128 || len(r.Key) > 512 || len(r.Pending) > 600 {
+		return false
+	}
+	future := now.Add(time.Minute)
+	if r.Last.After(future) || r.Window.After(future) || r.Since.After(future) || r.RestartWindow.After(future) || r.Inspected.After(future) {
+		return false
+	}
+	switch r.Level {
+	case start:
+		return true
+	case bad, warn, unknown:
+		if r.Last.IsZero() {
+			return false
+		}
+	case ok:
+	default:
+		return false
+	}
+	return !r.Since.IsZero() && !r.Window.IsZero()
+}
+
 func (w *watchdog) get(name string) *record {
 	r := w.records[name]
-	if r == nil || !(r.Level == ok || r.Level == bad || r.Level == warn || r.Level == unknown || r.Level == start) || r.Hits < 0 || len(r.ID) > 128 || len(r.Key) > 512 || len(r.Pending) > 600 {
-		r = &record{Level: start}
+	if !r.valid(time.Now()) {
+		var scope string
+		if r != nil && len(r.Scope) == 64 {
+			scope = r.Scope
+		}
+		r = &record{Level: start, Scope: scope}
 		w.records[name] = r
 	}
 	return r
@@ -96,7 +138,10 @@ func (w *watchdog) observe(name string, v result, now time.Time) string {
 	if changed {
 		p := v.level
 		// Changing diagnostics must not hide a continuous outage.
-		if r.Level == v.level {
+		if (r.Level == ok || r.Level == start || r.Level == unknown) && (v.level == bad || v.level == warn) {
+			// A continuous incident may alternate between DOWN and DEGRADED.
+			p = "unhealthy"
+		} else if r.Level == v.level {
 			p += "/" + v.key
 		}
 		if p != r.Pending {
@@ -156,17 +201,24 @@ func (w *watchdog) observe(name string, v result, now time.Time) string {
 }
 
 func (w *watchdog) container(r *record, s containerState, now time.Time) result {
-	if r.ID != "" && s.id != r.ID {
-		log.Print("Смена ID контейнера")
+	if !r.Inspected.IsZero() && now.Sub(r.Inspected) > 5*time.Minute {
+		// The delta spans an unknown period. Do not assign it to the last five minutes.
 		r.Restarts = 0
-		if s.status == "running" && s.health != "unhealthy" {
-			r.Hits = 0
-		}
+		r.Count = s.count
+		r.Started = s.started
+	}
+	if now.Sub(r.Inspected) >= time.Minute || r.Inspected.After(now) {
+		r.Inspected = now
+	}
+	if r.ID != "" && s.id != r.ID {
+		r.Restarts = 0
+
 	}
 	if now.Sub(r.RestartWindow) > 5*time.Minute {
 		r.Restarts = 0
 	}
-	if r.ID == s.id && (s.count > r.Count || !s.started.Equal(r.Started)) {
+	restarted := r.ID != "" && r.ID == s.id && (s.count > r.Count || !s.started.Equal(r.Started))
+	if restarted {
 		if r.Restarts == 0 {
 			r.RestartWindow = now
 		}
@@ -191,106 +243,7 @@ func (w *watchdog) container(r *record, s containerState, now time.Time) result 
 		return result{start, "", ""}
 	case s.health != "" && s.health != "healthy":
 		return result{unknown, "", reason}
-	case r.Restarts > 0:
-		return result{warn, "restart", "Обнаружен перезапуск"}
+
 	}
 	return result{ok, "", reason}
-}
-
-func (w *watchdog) poll(ctx context.Context) {
-	// Merge simultaneous DNS container and functional transitions into one delivery.
-	var dnsMessages []string
-	active := map[string]bool{}
-	emit := func(k string, v result) {
-		active[k] = true
-		if ctx.Err() == nil {
-			msg := w.observe(k, v, time.Now())
-			if msg == "" {
-				return
-			}
-			if k == "DNS" || k == "Docker adguardhome" || k == "Docker dnsdist" {
-				dnsMessages = append(dnsMessages, msg)
-			} else {
-				w.notify(msg)
-			}
-		}
-	}
-	type observation struct {
-		name string
-		v    result
-	}
-	results := make(chan observation, 2)
-	pending := 0
-	if w.sni != "" {
-		pending++
-		go func() { results <- observation{"TLS", w.tlsCheck(ctx)} }()
-	}
-	if w.agh != "" || w.dist != "" {
-		pending++
-		go func() { results <- observation{"DNS", w.dnsCheck(ctx)} }()
-	}
-	api := result{ok, "", "Docker API отвечает"}
-	probes := append([]service{}, w.extra...)
-	for _, svc := range w.services {
-		if svc.probe != nil {
-			probes = append(probes, svc)
-		}
-		k := "Docker " + svc.name
-		active[k] = true
-		sub, cancel := context.WithTimeout(ctx, w.timeout)
-		s, e := w.engine.inspect(sub, svc.name)
-		cancel()
-		switch {
-		case errors.Is(e, errMissing):
-			emit(k, result{bad, "", "Контейнер отсутствует"})
-		case e != nil:
-			api = result{unknown, "", "Ошибка Docker inspect"}
-			emit(k, result{level: start})
-		default:
-			emit(k, w.container(w.get(k), s, time.Now()))
-		}
-	}
-	if len(w.services) > 0 {
-		emit("Docker API", api)
-	}
-	if w.hysteria > 0 {
-		emit("UDP Hysteria2", udpBound(w.hysteria))
-	}
-	for _, p := range probes {
-		sub, cancel := context.WithTimeout(ctx, w.timeout)
-		good := probeHealthy(sub, p.probe)
-		cancel()
-		v := result{ok, "", "Локальная проверка успешна"}
-		if !good {
-			v = result{bad, "", "Ошибка локальной проверки"}
-		}
-		emit("Probe "+p.name, v)
-	}
-	for range pending {
-		o := <-results
-		emit(o.name, o.v)
-	}
-	if ctx.Err() != nil {
-		return
-	}
-	if len(dnsMessages) > 0 {
-		w.notify(strings.Join(dnsMessages, "\n\n"))
-	}
-	for k := range w.records {
-		if !active[k] {
-			delete(w.records, k)
-		}
-	}
-	w.save()
-}
-
-func (w *watchdog) run(ctx context.Context) {
-	for ctx.Err() == nil {
-		w.poll(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(w.interval):
-		}
-	}
 }

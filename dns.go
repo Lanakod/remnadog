@@ -5,14 +5,23 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
-	dns "golang.org/x/net/dns/dnsmessage"
 	"io"
 	"net"
 	"strings"
 	"time"
+
+	dns "golang.org/x/net/dns/dnsmessage"
 )
 
 type question struct{ domain, want string }
+
+func (q question) positive() bool {
+	if q.want == "A" {
+		return true
+	}
+	ip := net.ParseIP(q.want)
+	return ip != nil && !ip.IsUnspecified()
+}
 
 func (q question) query(ctx context.Context, network, addr string) string {
 	c, e := (&net.Dialer{}).DialContext(ctx, network, addr)
@@ -101,25 +110,61 @@ func (w *watchdog) endpoint(ctx context.Context, addr string) result {
 	var peak time.Duration
 	v := result{ok, "", ""}
 	for _, network := range networks {
+		// An unspecified IPv4 or NXDOMAIN is a policy expectation. A public
+		// fallback can resolve names correctly without enforcing local rules.
+		var positive, resolved, passed int
+		var firstError, resolutionError string
 		for _, q := range w.tests {
 			sub, cancel := context.WithTimeout(ctx, w.timeout)
 			t := time.Now()
 			err := q.query(sub, network, addr)
 			cancel()
 			peak = max(peak, time.Since(t))
-			if err != "" {
-				if network == "tcp" {
-					return result{bad, "", network + " " + q.domain + " " + err}
+			if q.positive() {
+				positive++
+			}
+			if err == "" {
+				passed++
+				if q.positive() {
+					resolved++
 				}
-				return result{warn, "udp", network + " " + q.domain + " " + err}
+				continue
+			}
+			detail := fmt.Sprintf("%s %s (ожидается %s): %s", network, q.domain, q.want, err)
+			if firstError == "" {
+				firstError = detail
+			}
+			if q.positive() && resolutionError == "" {
+				resolutionError = detail
+			}
+			if ctx.Err() != nil {
+				break
 			}
 		}
+		if firstError == "" {
+			continue
+		}
+		if resolutionError != "" {
+			firstError = resolutionError
+		}
+		if network == "tcp" && (passed == 0 || positive > 0 && resolved == 0) {
+			return result{bad, "", firstError}
+		}
+		v.level = warn
+		if network == "udp" {
+			v.key += "/udp"
+		} else if positive > resolved {
+			v.key = "partial"
+		} else {
+			v.key = "policy"
+		}
+		v.detail += firstError + "; "
 	}
 	if peak >= w.slow {
 		v.level = warn
-		v.key = "slow"
+		v.key += "/slow"
 	}
-	v.detail = peak.Round(time.Millisecond).String()
+	v.detail += peak.Round(time.Millisecond).String()
 	return v
 }
 

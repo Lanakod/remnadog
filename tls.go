@@ -15,9 +15,13 @@ import (
 )
 
 func (w *watchdog) tlsCheck(ctx context.Context) result {
+	return w.tlsCheckWithRoots(ctx, nil)
+}
+
+func (w *watchdog) tlsCheckWithRoots(ctx context.Context, roots *x509.CertPool) result {
 	ctx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()
-	d := tls.Dialer{NetDialer: &net.Dialer{}, Config: &tls.Config{ServerName: w.sni}}
+	d := tls.Dialer{NetDialer: &net.Dialer{}, Config: &tls.Config{ServerName: w.sni, RootCAs: roots}}
 	c, e := d.DialContext(ctx, "tcp", w.tlsAddr)
 	if e != nil {
 		var inv x509.CertificateInvalidError

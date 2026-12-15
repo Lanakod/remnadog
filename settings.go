@@ -102,12 +102,17 @@ func (c *watchConfig) configure() error {
 	if err != nil || c.slow <= 0 {
 		return fmt.Errorf("invalid DNS_SLOW")
 	}
+	positive := false
 	for _, s := range strings.Split(env("DNS_TESTS", "example.com=A,shadowcdn-test.invalid=NXDOMAIN"), ",") {
 		d, w, _ := strings.Cut(s, "=")
 		if !validDomain(d) || len(c.tests) >= 6 || !(w == "NXDOMAIN" || w == "A" || net.ParseIP(w).To4() != nil) {
 			return fmt.Errorf("invalid DNS_TESTS")
 		}
+		positive = positive || (question{d, w}).positive()
 		c.tests = append(c.tests, question{d, w})
+	}
+	if !positive && (c.dist != "" || c.agh != "") {
+		return fmt.Errorf("DNS_TESTS requires a positive A check")
 	}
 	return nil
 }

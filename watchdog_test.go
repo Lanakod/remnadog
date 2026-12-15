@@ -35,7 +35,11 @@ func TestLifecycle(t *testing.T) {
 			w.WriteHeader(503)
 			return
 		}
-		fmt.Fprintf(w, `{"Id":"%s","Name":"/node","State":{"Status":"%s","Running":true,"StartedAt":"2020-01-01T00:00:00Z"}}`, id, status)
+		year := 2020
+		if p == 4 {
+			year = 2021
+		}
+		fmt.Fprintf(w, `{"Id":"%s","Name":"/node","State":{"Status":"%s","Running":%t,"StartedAt":"%d-01-01T00:00:00Z"}}`, id, status, status == "running", year)
 	}))
 	defer server.Close()
 	c := watchConfig{stateDir: t.TempDir(), timeout: time.Second, failures: 2, services: []service{{name: "node"}}}
@@ -60,7 +64,7 @@ func TestLifecycle(t *testing.T) {
 	poll(1, 3)
 	w = makeWatch()
 	poll(1, 2)
-	poll(0, 2)
+	poll(4, 2)
 	poll(3, 3)
 	if len(messages) != 3 || !strings.Contains(messages[1], "RECOVERED") || !strings.Contains(messages[2], "Docker API: UNKNOWN") {
 		t.Fatal(messages)
@@ -188,7 +192,7 @@ func TestBackend(t *testing.T) {
 		t.Fatal("flap")
 	}
 	m.q = [3]uint64{}
-	if !strings.Contains(check(ok, 7, warn).detail, unknown) {
+	if !strings.Contains(check(ok, 7, ok).detail, unknown) {
 		t.Fatal("reset")
 	}
 }
@@ -296,5 +300,11 @@ func TestCooldownSummary(t *testing.T) {
 	}
 	if !strings.Contains(w.observe("DNS", result{level: ok}, now.Add(time.Minute)), "RECOVERED") {
 		t.Fatal("lost recovery")
+	}
+}
+
+func (w *watchdog) poll(ctx context.Context) {
+	for _, j := range w.prepare() {
+		w.apply(j.read(ctx))
 	}
 }
