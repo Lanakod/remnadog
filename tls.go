@@ -41,6 +41,7 @@ func (w *watchdog) tlsCheck(ctx context.Context) result {
 	defer c.Close()
 	return w.certificate(c.(*tls.Conn).ConnectionState().PeerCertificates[0], time.Now())
 }
+
 func (w *watchdog) certificate(cert *x509.Certificate, now time.Time) result {
 	fp := sha256.Sum256(cert.Raw)
 	v := result{ok, "", fmt.Sprintf("До %s SHA256=%x", cert.NotAfter.UTC(), fp)}

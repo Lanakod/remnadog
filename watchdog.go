@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -59,7 +60,9 @@ func newWatchdog(c watchConfig, d *dockerEngine, f func(string)) *watchdog {
 	}
 	return w
 }
+
 func (w *watchdog) path() string { return filepath.Join(w.stateDir, "monitor.json") }
+
 func (w *watchdog) save() {
 	b, _ := json.Marshal(w.records)
 	if bytes.Equal(b, w.previous) {
@@ -71,6 +74,7 @@ func (w *watchdog) save() {
 	}
 	w.previous = b
 }
+
 func (w *watchdog) get(name string) *record {
 	r := w.records[name]
 	if r == nil || !(r.Level == ok || r.Level == bad || r.Level == warn || r.Level == unknown || r.Level == start) || r.Hits < 0 || len(r.ID) > 128 || len(r.Key) > 512 || len(r.Pending) > 600 {
@@ -79,12 +83,13 @@ func (w *watchdog) get(name string) *record {
 	}
 	return r
 }
-func (w *watchdog) observe(name string, v result, now time.Time) {
+
+func (w *watchdog) observe(name string, v result, now time.Time) string {
 	r := w.get(name)
 	if now.Before(w.ready) || v.level == start {
 		r.Pending = ""
 		r.Hits = 0
-		return
+		return ""
 	}
 	changed := r.Level != v.level || r.Key != v.key
 	event := v.level
@@ -104,7 +109,7 @@ func (w *watchdog) observe(name string, v result, now time.Time) {
 			n = w.recoveries
 		}
 		if r.Hits < n {
-			return
+			return ""
 		}
 		if r.Window.IsZero() || now.Sub(r.Window) > 10*time.Minute {
 			r.Window = now
@@ -128,7 +133,7 @@ func (w *watchdog) observe(name string, v result, now time.Time) {
 	} else if v.level == ok || w.reminder == 0 || now.Sub(r.Last) < max(w.reminder, w.cooldown) {
 		r.Pending = ""
 		r.Hits = 0
-		return
+		return ""
 	}
 	r.Pending = ""
 	r.Hits = 0
@@ -136,7 +141,7 @@ func (w *watchdog) observe(name string, v result, now time.Time) {
 		v.detail += "\nЧастые переключения"
 		if r.Changes > 4 && now.Sub(r.Last) < w.cooldown && name != "TLS" && (v.level != bad || r.DownReported) {
 			r.Deferred = true
-			return
+			return ""
 		}
 	}
 	msg := fmt.Sprintf("ShadowCDN | %s\n%s: %s\n%s\n%s", w.node, name, event, v.detail, now.In(time.FixedZone("MSK", 10800)).Format("02.01.2006 15:04 MST"))
@@ -144,10 +149,12 @@ func (w *watchdog) observe(name string, v result, now time.Time) {
 	r.Deferred = false
 	r.DownReported = v.level == bad
 	if event != ok {
-		w.notify(msg)
 		r.Last = now
+		return msg
 	}
+	return ""
 }
+
 func (w *watchdog) container(r *record, s containerState, now time.Time) result {
 	if r.ID != "" && s.id != r.ID {
 		log.Print("Смена ID контейнера")
@@ -189,12 +196,23 @@ func (w *watchdog) container(r *record, s containerState, now time.Time) result 
 	}
 	return result{ok, "", reason}
 }
+
 func (w *watchdog) poll(ctx context.Context) {
+	// Merge simultaneous DNS container and functional transitions into one delivery.
+	var dnsMessages []string
 	active := map[string]bool{}
 	emit := func(k string, v result) {
 		active[k] = true
 		if ctx.Err() == nil {
-			w.observe(k, v, time.Now())
+			msg := w.observe(k, v, time.Now())
+			if msg == "" {
+				return
+			}
+			if k == "DNS" || k == "Docker adguardhome" || k == "Docker dnsdist" {
+				dnsMessages = append(dnsMessages, msg)
+			} else {
+				w.notify(msg)
+			}
 		}
 	}
 	type observation struct {
@@ -255,6 +273,9 @@ func (w *watchdog) poll(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	if len(dnsMessages) > 0 {
+		w.notify(strings.Join(dnsMessages, "\n\n"))
+	}
 	for k := range w.records {
 		if !active[k] {
 			delete(w.records, k)
@@ -262,6 +283,7 @@ func (w *watchdog) poll(ctx context.Context) {
 	}
 	w.save()
 }
+
 func (w *watchdog) run(ctx context.Context) {
 	for ctx.Err() == nil {
 		w.poll(ctx)

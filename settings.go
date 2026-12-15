@@ -27,6 +27,7 @@ func loopback(s string) bool {
 	n, err := strconv.ParseUint(p, 10, 16)
 	return e == nil && err == nil && n > 0 && net.ParseIP(h).IsLoopback()
 }
+
 func (c *watchConfig) configure() error {
 	for _, key := range []string{"REMNANODE_AUTO_RESTART", "CADDY_AUTO_RESTART"} {
 		if env(key, "false") != "false" {
@@ -110,6 +111,7 @@ func (c *watchConfig) configure() error {
 	}
 	return nil
 }
+
 func validDomain(d string) bool {
 	if len(d) > 253 {
 		return false

@@ -89,6 +89,7 @@ func (q question) query(ctx context.Context, network, addr string) string {
 	}
 	return "нет ожидаемой A"
 }
+
 func (w *watchdog) endpoint(ctx context.Context, addr string) result {
 	if addr == "" {
 		return result{unknown, "", "выключен"}
@@ -121,6 +122,7 @@ func (w *watchdog) endpoint(ctx context.Context, addr string) result {
 	v.detail = peak.Round(time.Millisecond).String()
 	return v
 }
+
 func (w *watchdog) dnsCheck(ctx context.Context) result {
 	ch := make(chan result, 1)
 	go func() { ch <- w.endpoint(ctx, w.agh) }()

@@ -52,6 +52,7 @@ func parseMetrics(b []byte) (sample, bool) {
 	}
 	return m, seen == 63
 }
+
 func (w *watchdog) metricsRead(ctx context.Context) (sample, bool) {
 	if w.metrics == "" {
 		return sample{}, false
@@ -76,6 +77,7 @@ func (w *watchdog) metricsRead(ctx context.Context) (sample, bool) {
 	}
 	return parseMetrics(b)
 }
+
 func (h *backendHistory) traffic(m sample, now time.Time) (string, bool) {
 	mask := 0
 	names := []string{"AGH", "Public-1", "Public-2"}
@@ -111,6 +113,7 @@ func (h *backendHistory) traffic(m sample, now time.Time) (string, bool) {
 	}
 	return strings.Join(used, ","), h.changes >= 3
 }
+
 func (w *watchdog) combine(a, d result, m sample, valid bool, now time.Time) result {
 	v := result{d.level, d.key, fmt.Sprintf("AGH %s %s\ndnsdist %s %s", a.level, a.detail, d.level, d.detail)}
 	if a.level == bad || a.level == warn {

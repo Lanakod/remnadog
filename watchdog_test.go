@@ -69,6 +69,7 @@ func TestLifecycle(t *testing.T) {
 		t.Fatal("corrupt state")
 	}
 }
+
 func TestDNS(t *testing.T) {
 	for _, mode := range []string{"NXDOMAIN", "wrongID", "wrongQuestion", "slow", "timeout", "udp"} {
 		t.Run(mode, func(t *testing.T) {
@@ -149,6 +150,7 @@ func TestDNS(t *testing.T) {
 		})
 	}
 }
+
 func TestBackend(t *testing.T) {
 	var b strings.Builder
 	for i, n := range []string{"AdGuard-Home", "AdGuard-Public-1", "AdGuard-Public-2"} {
@@ -190,6 +192,7 @@ func TestBackend(t *testing.T) {
 		t.Fatal("reset")
 	}
 }
+
 func TestTLS(t *testing.T) {
 	s := httptest.NewTLSServer(http.NotFoundHandler())
 	defer s.Close()
@@ -218,6 +221,7 @@ func TestTLS(t *testing.T) {
 		}
 	}
 }
+
 func TestConfig(t *testing.T) {
 	t.Setenv("REMNANODE_CONTAINER", "node")
 	t.Setenv("CADDY_CONTAINER", "")
@@ -231,6 +235,7 @@ func TestConfig(t *testing.T) {
 		t.Fatal("nonlocal")
 	}
 }
+
 func TestTelegramUnavailable(t *testing.T) {
 	s := httptest.NewServer(http.NotFoundHandler())
 	s.Close()
@@ -254,6 +259,7 @@ func TestRestartAndOOM(t *testing.T) {
 		t.Fatal("oom")
 	}
 }
+
 func TestMetricsAuth(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, pass, auth := r.BasicAuth()
@@ -273,5 +279,22 @@ func TestMetricsAuth(t *testing.T) {
 	w.timeout = time.Second
 	if m, ok := w.metricsRead(t.Context()); !ok || m.up != 7 {
 		t.Fatal(m)
+	}
+}
+
+func TestCooldownSummary(t *testing.T) {
+	w := watchdog{records: map[string]*record{}}
+	w.failures = 1
+	w.recoveries = 1
+	w.cooldown = time.Minute
+	now := time.Now()
+	for _, level := range []string{ok, bad, ok, bad} {
+		w.observe("DNS", result{level: level}, now)
+	}
+	if w.observe("DNS", result{level: ok}, now) != "" {
+		t.Fatal("expected debounce")
+	}
+	if !strings.Contains(w.observe("DNS", result{level: ok}, now.Add(time.Minute)), "RECOVERED") {
+		t.Fatal("lost recovery")
 	}
 }
