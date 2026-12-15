@@ -1,0 +1,7 @@
+services:
+  remnadog:
+    secrets:
+      - dnsdist_password
+secrets:
+  dnsdist_password:
+    file: ./secrets/dnsdist_password

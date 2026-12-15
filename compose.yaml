@@ -1,7 +1,7 @@
 services:
   remnadog:
     image: ${REMNADOG_IMAGE:-ghcr.io/lanakod/remnadog:latest}
-    restart: unless-stopped
+    restart: "on-failure:5"
     env_file: .env
     group_add:
       - "${DOCKER_SOCKET_GID:-0}"

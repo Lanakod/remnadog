@@ -1,3 +1,5 @@
+> This is the historical MVP guide. For the monitoring-only 2.0 candidate use [the current guide](README.md) and [example.env](example.env). Restart and exec actions have been removed.
+
 [Русский](README.md) · [English](README.en.md)
 
 # Remnadog

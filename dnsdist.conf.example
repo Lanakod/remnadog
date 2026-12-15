@@ -1,0 +1,13 @@
+-- Optional Lua fragment for dnsdist 2.0.12. Use a dedicated password.
+-- Replace the placeholder with hashPassword(...) output before activation.
+local digest = "REPLACE_WITH_SCRYPT_HASH"
+assert(digest:match("^%$scrypt%$"), "Configure the web password hash first")
+setAPIWritable(false)
+setWebserverConfig({
+  acl="127.0.0.1/32",
+  password=digest,
+  statsRequireAuthentication=true,
+  dashboardRequiresAuthentication=true,
+  apiRequiresAuthentication=true
+})
+webserver("127.0.0.1:8083")
