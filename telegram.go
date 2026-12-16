@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"time"
+
+	"golang.org/x/net/proxy"
 )
 
 type telegram struct {
@@ -21,10 +23,27 @@ type telegram struct {
 	notBefore time.Time // Only the delivery worker uses this field.
 }
 
+const telegramTimeout = 10 * time.Second
+
 func newTelegram(cfg telegramConfig) *telegram {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	if cfg.proxy != nil {
+		dialer, err := proxy.FromURL(cfg.proxy, &net.Dialer{KeepAlive: 30 * time.Second})
+		contextDialer, ok := dialer.(proxy.ContextDialer)
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if err != nil || !ok {
+				return nil, errors.New("cannot initialize Telegram SOCKS proxy")
+			}
+			// The HTTP transport may keep dialing after a request is canceled.
+			ctx, cancel := context.WithTimeout(ctx, telegramTimeout)
+			defer cancel()
+			return contextDialer.DialContext(ctx, network, addr)
+		}
+	}
 	return &telegram{
 		telegramConfig: cfg, base: "https://api.telegram.org",
-		client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: rejectRedirect},
+		client: &http.Client{Transport: transport, Timeout: telegramTimeout, CheckRedirect: rejectRedirect},
 	}
 }
 

@@ -2,13 +2,16 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -29,7 +32,10 @@ type watchConfig struct {
 type telegramConfig struct {
 	token, chat string
 	thread      int
+	proxy       *url.URL
 }
+
+const telegramSecretLimit = 4 << 10
 
 var containerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var tokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
@@ -169,31 +175,104 @@ func parseProbe(raw string) (*url.URL, error) {
 
 func loadTelegramConfig() (telegramConfig, error) {
 	cfg := telegramConfig{token: env("TELEGRAM_BOT_TOKEN", ""), chat: env("TELEGRAM_CHAT_ID", "")}
+	var err error
 	if path := env("TELEGRAM_BOT_TOKEN_FILE", ""); path != "" {
 		if cfg.token != "" {
 			return cfg, fmt.Errorf("set only one Telegram token source")
 		}
-		data, err := os.ReadFile(path)
+		cfg.token, err = readTelegramSecret("TELEGRAM_BOT_TOKEN_FILE", path)
 		if err != nil {
-			return cfg, fmt.Errorf("cannot read TELEGRAM_BOT_TOKEN_FILE")
+			return cfg, err
 		}
-		cfg.token = strings.TrimSpace(string(data))
-		if cfg.token == "" {
-			return cfg, fmt.Errorf("TELEGRAM_BOT_TOKEN_FILE is empty")
+	}
+	proxyURL := env("TELEGRAM_PROXY_URL", "")
+	if path := env("TELEGRAM_PROXY_URL_FILE", ""); path != "" {
+		if proxyURL != "" {
+			return cfg, fmt.Errorf("set only one of TELEGRAM_PROXY_URL and TELEGRAM_PROXY_URL_FILE")
+		}
+		proxyURL, err = readTelegramSecret("TELEGRAM_PROXY_URL_FILE", path)
+		if err != nil {
+			return cfg, err
+		}
+	}
+	if proxyURL != "" {
+		cfg.proxy, err = parseTelegramProxy(proxyURL)
+		if err != nil {
+			return cfg, err
 		}
 	}
 	if env("TELEGRAM_MESSAGE_THREAD_ID", "") != "" {
-		var err error
 		cfg.thread, err = positiveInt("TELEGRAM_MESSAGE_THREAD_ID", "", 1)
 		if err != nil {
 			return cfg, err
 		}
 	}
-	if cfg.token == "" && cfg.chat == "" && cfg.thread == 0 {
+	if cfg.token == "" && cfg.chat == "" && cfg.thread == 0 && cfg.proxy == nil {
 		return cfg, nil
 	}
 	if !tokenPattern.MatchString(cfg.token) || cfg.chat == "" {
 		return cfg, fmt.Errorf("Telegram requires a valid bot token and TELEGRAM_CHAT_ID")
 	}
 	return cfg, nil
+}
+
+func readTelegramSecret(key, path string) (string, error) {
+	// Nonblocking open allows inspection of a FIFO without waiting for a writer.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", fmt.Errorf("cannot read %s", key)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s must refer to a regular file", key)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, telegramSecretLimit+1))
+	if err != nil {
+		return "", fmt.Errorf("cannot read %s", key)
+	}
+	if len(data) > telegramSecretLimit {
+		return "", fmt.Errorf("%s exceeds the %d-byte limit", key, telegramSecretLimit)
+	}
+	value := strings.TrimSpace(string(data))
+	if value == "" {
+		return "", fmt.Errorf("%s is empty", key)
+	}
+	return value, nil
+}
+
+func parseTelegramProxy(raw string) (*url.URL, error) {
+	invalid := fmt.Errorf("invalid Telegram proxy URL in TELEGRAM_PROXY_URL or TELEGRAM_PROXY_URL_FILE")
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "socks5" && u.Scheme != "socks5h") || u.Opaque != "" ||
+		u.Path != "" || u.ForceQuery || u.RawQuery != "" || strings.Contains(raw, "#") {
+		return nil, invalid
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" {
+		return nil, invalid
+	}
+	ip, ipErr := netip.ParseAddr(host)
+	if strings.HasPrefix(u.Host, "[") {
+		if ipErr != nil || !ip.Is6() {
+			return nil, invalid
+		}
+	} else if ipErr != nil {
+		looksLikeIPv4 := strings.Contains(host, ".") && strings.Trim(host, "0123456789.") == ""
+		if looksLikeIPv4 || !validDomain(strings.TrimSuffix(host, ".")) {
+			return nil, invalid
+		}
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return nil, invalid
+	}
+	if u.User != nil {
+		user := u.User.Username()
+		password, _ := u.User.Password()
+		if len(user) == 0 || len(user) > 255 || len(password) == 0 || len(password) > 255 {
+			return nil, invalid
+		}
+	}
+	return u, nil
 }
