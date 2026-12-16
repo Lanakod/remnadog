@@ -1,4 +1,8 @@
-# RemnaDog 2.0
+# RemnaDog 2.2.0 · Candidate
+
+## Notification preview (2.2.0 candidate)
+
+Build with `go build -o remnadog .`. From the repository root, run `./remnadog preview-notifications` for plain text examples or `./remnadog preview-notifications --html` for Telegram HTML fragments. This local command does not contact Telegram, Docker API, or production services and needs no credentials. See the [preview catalog](docs/NOTIFICATION_PREVIEW.md), [HTML preview](docs/NOTIFICATION_PREVIEW.html), and [style guide](docs/NOTIFICATION_STYLE_GUIDE.md). Keep the existing state volume during upgrades. To roll back, stop the agent, restore the previous Compose files and pinned image digest, then start it again without deleting the state volume. Select a verified local image, run `check-config` and recreate only the remnadog service. The real `test-telegram` command sends a message.
 
 [Russian operations guide](README.md) · [Environment template](example.env)
 

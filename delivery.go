@@ -183,7 +183,7 @@ func (q *outbox) enqueue(key, msg string) bool {
 		return false
 	}
 	if utf8.RuneCountInString(msg) > 3900 {
-		msg = string([]rune(msg)[:3899]) + "…"
+		msg = shortenNotificationRunes(msg, 3900)
 	}
 	v := notice{key, msg, q.scopes[key], ready}
 	if idx == len(q.data.Items) {
@@ -279,16 +279,7 @@ func (q *outbox) run(ctx context.Context) {
 			}
 			continue
 		}
-		parts := make([]string, len(batch))
-		for i, v := range batch {
-			parts[i] = v.Message
-		}
-		body, err := q.sender.payload(strings.Join(parts, "\n\n"))
-		var code int
-		var after time.Duration
-		if err == nil {
-			code, after = q.sender.sendOnce(ctx, body)
-		}
+		code, after := q.sender.sendRenderedOnce(ctx, renderBatch(batch))
 		if code == http.StatusOK {
 			delay = time.Second
 			q.complete(batch, true, time.Now().Add(delay))
