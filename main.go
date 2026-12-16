@@ -21,6 +21,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "preview-notifications" && (len(args) == 1 || len(args) == 2 && args[1] == "--html") {
+		return previewNotifications(os.Stdout, len(args) == 2)
+	}
 	if len(args) == 2 && args[0] == "maintenance" {
 		path := filepath.Join(env("STATE_DIR", "/state"), "maintenance")
 		switch args[1] {
@@ -38,7 +41,7 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 	if len(args) > 1 || (len(args) == 1 && args[0] != "test-telegram" && args[0] != "check-config") {
-		return errors.New("usage: remnadog [check-config | test-telegram | maintenance on | maintenance off]")
+		return errors.New("usage: remnadog [preview-notifications [--html] | check-config | test-telegram | maintenance on | maintenance off]")
 	}
 	telegramCfg, err := loadTelegramConfig()
 	if err != nil {
@@ -54,7 +57,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
-		if err := newTelegram(telegramCfg).send(ctx, "["+nodeName()+"] Remnadog | проверка уведомлений"); err != nil {
+		if err := newTelegram(telegramCfg).sendRendered(ctx, renderTest(nodeName(), time.Now(), env("TELEGRAM_BOT_TOKEN_FILE", "") != "", telegramCfg.proxy != nil)); err != nil {
 			return err
 		}
 		log.Print("Проверочное сообщение доставлено в Telegram")

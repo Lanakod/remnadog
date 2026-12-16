@@ -189,7 +189,7 @@ func (w *watchdog) observe(name string, v result, now time.Time) string {
 			return ""
 		}
 	}
-	msg := fmt.Sprintf("ShadowCDN | %s\n%s: %s\n%s\n%s", w.node, name, event, v.detail, now.In(time.FixedZone("MSK", 10800)).Format("02.01.2006 15:04 MST"))
+	msg := fmt.Sprintf("ShadowCDN | %s\n%s: %s\n%s\n%s", w.node, name, event, v.detail, now.In(time.FixedZone("MSK", 10800)).Format("02.01.2006 15:04:05 MST"))
 	log.Print(msg)
 	r.Deferred = false
 	r.DownReported = v.level == bad
